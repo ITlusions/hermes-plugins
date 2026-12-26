@@ -9,18 +9,21 @@ Hermes Agent plugins from ITlusions.
 
 ## Install
 
-```powershell
-hermes plugins install ITlusions/hermes-plugins
-```
+Copy each plugin folder into the Hermes plugins directory:
 
-The plugins live in subfolders, so install each one from its folder with
-`hermes plugins install` pointed at a local clone, or copy the folder into `%LOCALAPPDATA%\hermes\plugins\`.
+```powershell
+Copy-Item -Recurse structured-reasoning "$env:LOCALAPPDATA\hermes\plugins\"
+Copy-Item -Recurse decision-log "$env:LOCALAPPDATA\hermes\plugins\"
+hermes plugins validate "$env:LOCALAPPDATA\hermes\plugins\structured-reasoning"
+hermes plugins enable structured-reasoning
+hermes plugins enable decision-log
+```
 
 `structured-reasoning` needs `ANTHROPIC_API_KEY` in the environment. Logs go to
 `%LOCALAPPDATA%\hermes\reasoning-log\` unless `HERMES_REASONING_LOG_DIR` is set.
-
 ## Status
 
 - `hermes plugins validate` passes for both plugins.
 - Redaction and the decision log are tested offline.
 - The live model calls are not tested yet.
+
