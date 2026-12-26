@@ -1,0 +1,10 @@
+name: decision-log
+label: Decision log
+kind: standalone
+version: "0.1.0"
+manifest_version: 2
+requires_hermes: ">=0.23.6"
+description: Records the decision taken after a structured reasoning run, linked by run ID.
+author: ITlusions
+provides_tools:
+  - record_decision

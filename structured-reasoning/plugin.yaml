@@ -1,0 +1,12 @@
+name: structured-reasoning
+label: Structured reasoning
+kind: standalone
+version: "0.1.0"
+manifest_version: 2
+requires_hermes: ">=0.23.6"
+description: Answers hard analytical or technical questions with a fixed five-step reasoning procedure and logs each run.
+author: ITlusions
+provides_tools:
+  - structured_reasoning
+python_dependencies:
+  - anthropic
