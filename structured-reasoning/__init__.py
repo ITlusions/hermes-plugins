@@ -15,13 +15,15 @@ import json
 import os
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import anthropic
 
+from .redaction import redact
+
 MODEL = os.environ.get("HERMES_REASONING_MODEL", "claude-sonnet-5-6")
-MAX_TOKENS = 1024
+MAX_TOKENS = 4096
 TIMEOUT_SECONDS = 120.0
 MAX_QUESTION_CHARS = 4000
 
@@ -33,21 +35,17 @@ STEPS = [
     ("check", "Check the draft against the question. Mark assumptions. Name one "
               "counter-argument or failure case and say whether it changes the answer."),
     ("answer", "Give the final answer in two or three sentences, then the key steps briefly. "
-               "End with a confidence line: high, medium or low, and the one thing that would change it."),
+               "End with one line in the form 'Confidence: high, medium or low - the one thing that would change it'."),
 ]
 
-# Patterns that look like credentials. Matches are replaced before anything is written to the log.
-SECRET_PATTERNS = [
-    re.compile(r"sk-ant-[A-Za-z0-9_\-]{10,}"),
-    re.compile(r"(?i)(api[_-]?key|token|password|secret)\s*[:=]\s*\S+"),
-]
+CONFIDENCE_PATTERN = re.compile(r"(?im)^\W*confidence\W+(high|medium|low)\b")
 
 SCHEMA = {
     "name": "structured_reasoning",
     "description": (
         "Answer a hard analytical or technical question with a fixed five-step reasoning "
-        "procedure. Returns JSON with run_id, answer and confidence. Use for diagnoses, "
-        "comparisons and plans, not for simple lookups."
+        "procedure. Returns JSON with status, run_id, answer and confidence (high, medium, low or "
+        "unknown). Use for diagnoses, comparisons and plans, not for simple lookups."
     ),
     "parameters": {
         "type": "object",
@@ -68,10 +66,8 @@ def _log_dir() -> Path:
     return Path(base) / "hermes" / "reasoning-log"
 
 
-def redact(text: str) -> str:
-    for pattern in SECRET_PATTERNS:
-        text = pattern.sub("[REDACTED]", text)
-    return text
+class ReasoningError(Exception):
+    """A failure whose message is safe to return to the caller."""
 
 
 def _append_log(record: dict) -> None:
@@ -81,11 +77,27 @@ def _append_log(record: dict) -> None:
         handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
-async def _run_steps(question: str) -> tuple[dict, list[dict]]:
-    client = anthropic.AsyncAnthropic(api_key=os.environ["ANTHROPIC_API_KEY"], timeout=TIMEOUT_SECONDS)
+def _step_text(name: str, response) -> str:
+    if response.stop_reason != "end_turn":
+        raise ReasoningError(f"step '{name}' did not finish (stop_reason: {response.stop_reason})")
+    text = "".join(block.text for block in response.content if block.type == "text").strip()
+    if not text:
+        raise ReasoningError(f"step '{name}' returned no text")
+    return text
+
+
+def _confidence(answer: str) -> str:
+    matches = CONFIDENCE_PATTERN.findall(answer)
+    return matches[-1].lower() if matches else "unknown"
+
+
+async def _run_steps(question: str) -> list[dict]:
+    api_key = os.environ.get("ANTHROPIC_API_KEY")
+    if not api_key:
+        raise ReasoningError("ANTHROPIC_API_KEY is not set")
+    client = anthropic.AsyncAnthropic(api_key=api_key, timeout=TIMEOUT_SECONDS)
     context = f"Question: {question}"
     steps: list[dict] = []
-    output = ""
     for name, instruction in STEPS:
         response = await client.messages.create(
             model=MODEL,
@@ -93,10 +105,10 @@ async def _run_steps(question: str) -> tuple[dict, list[dict]]:
             system=f"You are one step in a structured reasoning procedure. Step: {name}. {instruction}",
             messages=[{"role": "user", "content": context}],
         )
-        output = response.content[0].text
+        output = _step_text(name, response)
         steps.append({"step": name, "output": output})
         context += f"\n\n## {name}\n{output}"
-    return {"answer": output}, steps
+    return steps
 
 
 async def _handler(args, **kwargs):
@@ -107,28 +119,32 @@ async def _handler(args, **kwargs):
         return json.dumps({"status": "failed", "error": f"question is longer than {MAX_QUESTION_CHARS} characters"})
 
     run_id = uuid.uuid4().hex
-    started = datetime.now(timezone.utc).isoformat()
+    started = datetime.now(UTC).isoformat()
     try:
-        final, steps = await _run_steps(question)
-    except Exception as error:  # the model call failed; keep the reason, not the key
+        steps = await _run_steps(question)
+    except Exception as error:
         message = redact(str(error))
         await asyncio.to_thread(_append_log, {
             "run_id": run_id, "started": started, "model": MODEL,
             "question": redact(question), "status": "failed", "error": message,
         })
-        return json.dumps({"status": "failed", "run_id": run_id, "error": "Reasoning failed; see the log."})
+        reason = message if isinstance(error, ReasoningError) else "Reasoning failed; see the log."
+        return json.dumps({"status": "failed", "run_id": run_id, "error": reason})
 
+    answer = steps[-1]["output"]
     record = {
         "run_id": run_id,
         "started": started,
         "model": MODEL,
         "question": redact(question),
         "steps": [{"step": s["step"], "output": redact(s["output"])} for s in steps],
-        "answer": redact(final["answer"]),
+        "answer": redact(answer),
+        "confidence": _confidence(answer),
         "status": "ok",
     }
     await asyncio.to_thread(_append_log, record)
-    return json.dumps({"status": "ok", "run_id": run_id, "answer": record["answer"]}, ensure_ascii=False)
+    result = {key: record[key] for key in ("status", "run_id", "answer", "confidence")}
+    return json.dumps(result, ensure_ascii=False)
 
 
 def register(ctx):
